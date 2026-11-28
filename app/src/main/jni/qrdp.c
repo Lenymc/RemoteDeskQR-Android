@@ -26,6 +26,7 @@
 
 #include <freerdp/freerdp.h>
 #include <freerdp/constants.h>
+#include <freerdp/graphics.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/input.h>
 #include <freerdp/update.h>
@@ -85,6 +86,16 @@ struct qrdp_s
 	volatile int stop;
 	volatile int attached;   /* bitmap 是否已绑定 */
 	volatile int jni_attached; /* 连接线程是否已 attach JVM */
+
+	/* 远端鼠标指针形状：FreeRDP 线程写，Java 轮询读，独立锁避免撕裂。 */
+	pthread_mutex_t pointerLock;
+	volatile int pointerSeq;
+	int pointerValid;
+	int pointerWidth;
+	int pointerHeight;
+	int pointerHotX;
+	int pointerHotY;
+	UINT32* pointerArgb;
 
 	char errmsg[512];
 
@@ -281,11 +292,275 @@ static void qrdp_on_channel_connected(void* context, ChannelConnectedEventArgs* 
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* 远端鼠标指针形状                                                    */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 把 RDP 的 AND/XOR 掩码解成 Android 可直接建 PointerIcon 的 ARGB 像素。
+ *
+ * 语义对齐 FreeRDP 的 freerdp_image_copy_from_pointer_data：
+ *   - 单色（xorBpp == 1）：AND=0 才可见（XOR=0 黑、XOR=1 白），AND=1 透明；掩码自上而下，不翻转。
+ *   - 彩色（24/32bpp）：掩码自下而上存放，需垂直翻转；AND=1 表示黑/白像素要做透明/反色处理。
+ *   - 两种掩码的行步长都是 2 字节对齐（(w+7)/8 后补偶数），不是 4 字节对齐。
+ *   - 例外：Win50 记事本 I 型光标为 1bpp 且 AND 掩码整片 0xFF，形状只写在 XOR 里，
+ *     按标准语义会全透明；检测 AND 全 1 时直接用 XOR 位画黑，保证远程形态不丢失。
+ */
+static UINT32* qrdp_pointer_decode(const rdpPointer* p, int* outW, int* outH)
+{
+	if (!p || !p->xorMaskData)
+		return NULL;
+
+	int w = (int)p->width;
+	int h = (int)p->height;
+	if (w <= 0 || h <= 0 || w > 256 || h > 256)
+		return NULL;
+
+	int bpp = (int)p->xorBpp;
+	if (bpp != 1 && bpp != 24 && bpp != 32)
+		bpp = 24;
+
+	const int mono = (bpp == 1);
+	/* 单色指针的掩码不翻转；彩色指针的掩码自下而上存放，需要翻转。 */
+	const int vflip = !mono;
+
+	UINT32* out = (UINT32*)calloc((size_t)w * (size_t)h, sizeof(UINT32));
+	if (!out)
+		return NULL;
+
+	size_t xorStride;
+	if (mono)
+		xorStride = (size_t)((w + 7) / 8);
+	else
+		xorStride = (size_t)w * (size_t)(bpp / 8);
+	if (xorStride % 2)
+		xorStride++;
+
+	size_t andStride = (size_t)((w + 7) / 8);
+	if (andStride % 2)
+		andStride++;
+
+	const BYTE* andBase = p->andMaskData;
+
+	/*
+	 * 某些服务端（Win50 记事本的 I 型文本光标）下发的 1bpp 指针 AND 掩码整片 0xFF，
+	 * 但形状完整写在 XOR 掩码里。按 FreeRDP 标准语义 AND=1 表示透明，会把整枚
+	 * 光标解成全透明、退回 Android 系统箭头，表现为「记事本里指针和系统不一致」。
+	 * 检测到 AND 全 1 时改用 XOR 位直接决定形状：XOR=1 画黑（与 Windows 默认
+	 * I-beam 一致），XOR=0 透明。其余 1bpp / 24 / 32bpp 指针维持原有语义。
+	 */
+	int andAllOne = 0;
+	if (andBase)
+	{
+		andAllOne = 1;
+		for (size_t i = 0; i < andStride * (size_t)h; i++)
+		{
+			if (andBase[i] != 0xFF)
+			{
+				andAllOne = 0;
+				break;
+			}
+		}
+	}
+
+	for (int y = 0; y < h; y++)
+	{
+		int sy = vflip ? (h - 1 - y) : y;
+		const BYTE* xrow = p->xorMaskData + (size_t)sy * xorStride;
+		const BYTE* arow = andBase ? andBase + (size_t)sy * andStride : NULL;
+
+		for (int x = 0; x < w; x++)
+		{
+			int andBit = arow ? ((arow[x >> 3] >> (7 - (x & 7))) & 1) : 0;
+			UINT32 pixel = 0;
+
+			if (mono)
+			{
+				int xorBit = (xrow[x >> 3] >> (7 - (x & 7))) & 1;
+				if (andAllOne)
+					pixel = xorBit ? 0xFF000000 : 0x00000000; /* AND 全 1：XOR 位即形状，画黑 */
+				else if (!andBit)
+					pixel = xorBit ? 0xFFFFFFFF : 0xFF000000; /* AND=0：XOR=1 白、0 黑 */
+				else
+					pixel = 0x00000000; /* AND=1：透明（XOR=1 的反色无底色可依，按透明处理） */
+			}
+			else
+			{
+				UINT32 r, g, b, a = 0xFF;
+				if (bpp == 24)
+				{
+					b = xrow[x * 3 + 0];
+					g = xrow[x * 3 + 1];
+					r = xrow[x * 3 + 2];
+				}
+				else
+				{
+					b = xrow[x * 4 + 0];
+					g = xrow[x * 4 + 1];
+					r = xrow[x * 4 + 2];
+					a = xrow[x * 4 + 3];
+					/* 个别服务端 32bpp 指针 alpha 恒为 0，直接采用会导致整张图不可见。 */
+					if (a == 0)
+						a = 0xFF;
+				}
+
+				if (andBit && r == 0 && g == 0 && b == 0)
+					pixel = 0x00000000; /* AND=1 且 XOR 黑：透明 */
+				else if (andBit && r == 0xFF && g == 0xFF && b == 0xFF)
+					pixel = 0x00000000; /* AND=1 且 XOR 白：反色，按透明处理 */
+				else
+					pixel = (a << 24) | (r << 16) | (g << 8) | b;
+			}
+
+			out[(size_t)y * (size_t)w + (size_t)x] = pixel;
+		}
+	}
+
+	int visible = 0;
+	for (int i = 0; i < w * h; i++)
+		if (((out[i] >> 24) & 0xFF) != 0)
+			visible++;
+
+	/*
+	 * 24/32bpp 指针里 AND 全 1 + XOR 纯白是 RDP 的「反色光标」表示：Windows 客户端
+	 * 会把白色像素按背景反色绘制（白底上呈黑色）。原逻辑把白色当透明丢弃，
+	 * OMC-215 记事本的白色 I 型光标因此整张图消失、回退成 Android 系统箭头。
+	 * 这里在白底场景用黑色近似反色结果。
+	 */
+	if (!mono && visible == 0 && andAllOne)
+	{
+		visible = 0;
+		for (int y = 0; y < h; y++)
+		{
+			int sy = vflip ? (h - 1 - y) : y;
+			const BYTE* xrow = p->xorMaskData + (size_t)sy * xorStride;
+			for (int x = 0; x < w; x++)
+			{
+				UINT32 r, g, b, pixel;
+				if (bpp == 24)
+				{
+					b = xrow[x * 3 + 0];
+					g = xrow[x * 3 + 1];
+					r = xrow[x * 3 + 2];
+				}
+				else
+				{
+					b = xrow[x * 4 + 0];
+					g = xrow[x * 4 + 1];
+					r = xrow[x * 4 + 2];
+				}
+				if (!r && !g && !b)
+					pixel = 0;
+				else if (r == 0xFF && g == 0xFF && b == 0xFF)
+					pixel = 0xFF000000; /* 反色：白底上取黑 */
+				else
+					pixel = (0xFFU << 24) | (r << 16) | (g << 8) | b;
+				out[(size_t)y * (size_t)w + (size_t)x] = pixel;
+				if (pixel)
+					visible++;
+			}
+		}
+	}
+
+	*outW = w;
+	*outH = h;
+	return out;
+}
+
+static void qrdp_pointer_store(qrdp_t* q, int valid, const rdpPointer* p)
+{
+	if (!q)
+		return;
+
+	UINT32* argb = NULL;
+	int w = 0;
+	int h = 0;
+	if (valid && p)
+	{
+		argb = qrdp_pointer_decode(p, &w, &h);
+		if (!argb)
+			valid = 0;
+	}
+
+	pthread_mutex_lock(&q->pointerLock);
+	free(q->pointerArgb);
+	q->pointerArgb = argb;
+	q->pointerValid = valid;
+	q->pointerWidth = w;
+	q->pointerHeight = h;
+	q->pointerHotX = p ? (int)p->xPos : 0;
+	q->pointerHotY = p ? (int)p->yPos : 0;
+	q->pointerSeq++;
+	pthread_mutex_unlock(&q->pointerLock);
+}
+
+static BOOL qrdp_pointer_new(rdpContext* context, rdpPointer* pointer)
+{
+	WINPR_UNUSED(context);
+	WINPR_UNUSED(pointer);
+	return TRUE;
+}
+
+static void qrdp_pointer_free(rdpContext* context, rdpPointer* pointer)
+{
+	WINPR_UNUSED(context);
+	WINPR_UNUSED(pointer);
+}
+
+static BOOL qrdp_pointer_set(rdpContext* context, const rdpPointer* pointer)
+{
+	qrdpContext* qc = (qrdpContext*)context;
+	qrdp_pointer_store(qc ? qc->owner : NULL, 1, pointer);
+	return TRUE;
+}
+
+static BOOL qrdp_pointer_set_null(rdpContext* context)
+{
+	qrdpContext* qc = (qrdpContext*)context;
+	qrdp_pointer_store(qc ? qc->owner : NULL, 0, NULL);
+	return TRUE;
+}
+
+static BOOL qrdp_pointer_set_default(rdpContext* context)
+{
+	qrdpContext* qc = (qrdpContext*)context;
+	qrdp_pointer_store(qc ? qc->owner : NULL, 0, NULL);
+	return TRUE;
+}
+
+static BOOL qrdp_pointer_set_position(rdpContext* context, UINT32 x, UINT32 y)
+{
+	/* 系统光标位置由平板外接鼠标自己管理，服务端坐标不影响图标形状。 */
+	WINPR_UNUSED(context);
+	WINPR_UNUSED(x);
+	WINPR_UNUSED(y);
+	return TRUE;
+}
+
+static void qrdp_register_pointer(rdpContext* context)
+{
+	rdpPointer proto;
+
+	if (!context || !context->graphics || !context->graphics->Pointer_Prototype)
+		return;
+
+	memset(&proto, 0, sizeof(proto));
+	proto.size = sizeof(rdpPointer);
+	proto.New = qrdp_pointer_new;
+	proto.Free = qrdp_pointer_free;
+	proto.Set = qrdp_pointer_set;
+	proto.SetNull = qrdp_pointer_set_null;
+	proto.SetDefault = qrdp_pointer_set_default;
+	proto.SetPosition = qrdp_pointer_set_position;
+	graphics_register_pointer(context->graphics, &proto);
+}
+
 static BOOL qrdp_pre_connect(freerdp* instance)
 {
-	QLOGE("pre_connect: RedirectClipboard=%d", (int)instance->settings->RedirectClipboard);
+	QLOGE("pre_connect: RedirectClipboard=%d",
+	      (int)freerdp_settings_get_bool(instance->context->settings, FreeRDP_RedirectClipboard));
 	PubSub_SubscribeChannelConnected(instance->context->pubSub, qrdp_on_channel_connected);
-	if (!freerdp_client_load_addins(instance->context->channels, instance->settings))
+	if (!freerdp_client_load_addins(instance->context->channels, instance->context->settings))
 	{
 		WLog_ERR(TAG, "加载通道插件失败");
 		return FALSE;
@@ -298,9 +573,9 @@ static BOOL qrdp_post_connect(freerdp* instance)
 	qrdpContext* qc = (qrdpContext*)instance->context;
 	qrdp_t* q = qc->owner;
 
-	rdpSettings* settings = instance->settings;
-	q->width = (int)settings->DesktopWidth;
-	q->height = (int)settings->DesktopHeight;
+	rdpSettings* settings = instance->context->settings;
+	q->width = (int)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+	q->height = (int)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 	q->stride = (UINT32)q->width * 4;
 
 	free(q->fb);
@@ -320,9 +595,12 @@ static BOOL qrdp_post_connect(freerdp* instance)
 		return FALSE;
 	}
 
-	instance->update->BeginPaint = qrdp_begin_paint;
-	instance->update->EndPaint = qrdp_end_paint;
-	instance->update->PlaySound = qrdp_play_sound;
+	instance->context->update->BeginPaint = qrdp_begin_paint;
+	instance->context->update->EndPaint = qrdp_end_paint;
+	instance->context->update->PlaySound = qrdp_play_sound;
+
+	/* 接管远端指针形状：服务端切到窗口边缘的左右箭头时，本地系统光标要跟着变。 */
+	qrdp_register_pointer(instance->context);
 
 	/* disp 通道可能早于 post_connect 连上，这里再补一次，保证宽高已就绪 */
 	qrdp_try_send_scale(q);
@@ -449,7 +727,7 @@ static rdpContext* qrdp_context_create(RDP_CLIENT_ENTRY_POINTS* pp)
 		return NULL;
 	}
 
-	instance->settings = pp->settings;
+	/* FreeRDP 3.x: settings 通过 freerdp_context_new_ex 传入，不再写 instance->settings。 */
 	instance->ContextSize = pp->ContextSize;
 	instance->ContextNew = qrdp_context_new_cb;
 	instance->ContextFree = qrdp_context_free_cb;
@@ -463,15 +741,15 @@ static rdpContext* qrdp_context_create(RDP_CLIENT_ENTRY_POINTS* pp)
 	}
 	CopyMemory(instance->pClientEntryPoints, pp, pp->Size);
 
-	if (!freerdp_context_new(instance))
+	if (!freerdp_context_new_ex(instance, pp->settings))
 	{
-		QLOGE("freerdp_context_new 失败 ctxSize=%u", (unsigned)pp->ContextSize);
+		QLOGE("freerdp_context_new_ex 失败 ctxSize=%u", (unsigned)pp->ContextSize);
 		free(instance->pClientEntryPoints);
 		freerdp_free(instance);
 		return NULL;
 	}
 	QLOGI("freerdp_context_new 成功 ctx=%p settings=%p", (void*)instance->context,
-	      (void*)instance->settings);
+	      (void*)pp->settings);
 
 	if (freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0) != CHANNEL_RC_OK)
 	{
@@ -484,7 +762,6 @@ static rdpContext* qrdp_context_create(RDP_CLIENT_ENTRY_POINTS* pp)
 
 	context = instance->context;
 	context->instance = instance;
-	context->settings = instance->settings;
 	return context;
 }
 
@@ -614,9 +891,11 @@ static void qrdp_destroy(qrdp_t* q)
 	}
 
 	free(q->fb);
+	free(q->pointerArgb);
 	free(q->user);
 	free(q->domain);
 	free(q->password);
+	pthread_mutex_destroy(&q->pointerLock);
 	pthread_mutex_destroy(&q->lock);
 	free(q);
 }
@@ -635,6 +914,7 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeCreate(JNIEnv* env, jclass cls
 		return 0;
 
 	pthread_mutex_init(&q->lock, NULL);
+	pthread_mutex_init(&q->pointerLock, NULL);
 	q->state = ST_INIT;
 	(*env)->GetJavaVM(env, &q->vm);
 
@@ -886,6 +1166,52 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeFrameSeq(JNIEnv* env, jclass c
 }
 
 JNIEXPORT jint JNICALL
+Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativePointerSeq(JNIEnv* env, jclass cls, jlong h)
+{
+	WINPR_UNUSED(env);
+	WINPR_UNUSED(cls);
+	qrdp_t* q = (qrdp_t*)(intptr_t)h;
+	return q ? q->pointerSeq : 0;
+}
+
+/** 返回 [seq, valid, w, h, hotX, hotY, ARGB...]；valid=0 表示回退到内置小箭头。 */
+JNIEXPORT jintArray JNICALL
+Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativePointer(JNIEnv* env, jclass cls, jlong h)
+{
+	WINPR_UNUSED(cls);
+	qrdp_t* q = (qrdp_t*)(intptr_t)h;
+	if (!q)
+		return NULL;
+
+	pthread_mutex_lock(&q->pointerLock);
+	int seq = q->pointerSeq;
+	int valid = q->pointerValid;
+	int w = q->pointerWidth;
+	int hgt = q->pointerHeight;
+	int hx = q->pointerHotX;
+	int hy = q->pointerHotY;
+	int count = valid && q->pointerArgb ? w * hgt : 0;
+	jintArray out = (*env)->NewIntArray(env, 6 + count);
+	if (out)
+	{
+		jint header[6];
+		header[0] = (jint)seq;
+		header[1] = (jint)valid;
+		header[2] = (jint)w;
+		header[3] = (jint)hgt;
+		header[4] = (jint)hx;
+		header[5] = (jint)hy;
+		(*env)->SetIntArrayRegion(env, out, 0, 6, header);
+		if (count > 0)
+		{
+			(*env)->SetIntArrayRegion(env, out, 6, count, (const jint*)q->pointerArgb);
+		}
+	}
+	pthread_mutex_unlock(&q->pointerLock);
+	return out;
+}
+
+JNIEXPORT jint JNICALL
 Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeDesktopWidth(JNIEnv* env, jclass cls, jlong h)
 {
 	WINPR_UNUSED(env);
@@ -966,12 +1292,12 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeMouse(JNIEnv* env, jclass cls,
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
 	qrdp_t* q = (qrdp_t*)(intptr_t)h;
-	if (!q || !q->instance || !q->instance->input || q->state != ST_CONNECTED)
+	if (!q || !q->instance || !q->instance->context->input || q->state != ST_CONNECTED)
 	{
 		QLOGE("mouse 忽略 q=%p state=%d", (void*)q, q ? q->state : -1);
 		return;
 	}
-	BOOL ok = freerdp_input_send_mouse_event(q->instance->input, (UINT16)flags, (UINT16)x, (UINT16)y);
+	BOOL ok = freerdp_input_send_mouse_event(q->instance->context->input, (UINT16)flags, (UINT16)x, (UINT16)y);
 	/* 只记按钮事件，纯 MOVE 每帧都有，打日志会刷屏。 */
 	if (flags & (PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 | PTR_FLAGS_BUTTON3))
 	{
@@ -988,7 +1314,7 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeWheel(JNIEnv* env, jclass cls,
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
 	qrdp_t* q = (qrdp_t*)(intptr_t)h;
-	if (!q || !q->instance || !q->instance->input || q->state != ST_CONNECTED)
+	if (!q || !q->instance || !q->instance->context->input || q->state != ST_CONNECTED)
 		return;
 
 	/* 滚轮必须走普通鼠标事件；extended 仅供 X 键，发 wheel 会被
@@ -999,7 +1325,7 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeWheel(JNIEnv* env, jclass cls,
 	UINT16 flags = PTR_FLAGS_WHEEL | 0x78;
 	if (delta > 0)
 		flags |= PTR_FLAGS_WHEEL_NEGATIVE;
-	freerdp_input_send_mouse_event(q->instance->input, flags, 0, 0);
+	freerdp_input_send_mouse_event(q->instance->context->input, flags, 0, 0);
 }
 
 JNIEXPORT void JNICALL
@@ -1010,7 +1336,7 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeKey(JNIEnv* env, jclass cls, j
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
 	qrdp_t* q = (qrdp_t*)(intptr_t)h;
-	if (!q || !q->instance || !q->instance->input || q->state != ST_CONNECTED)
+	if (!q || !q->instance || !q->instance->context->input || q->state != ST_CONNECTED)
 		return;
 
 	UINT16 flags = 0;
@@ -1020,7 +1346,7 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeKey(JNIEnv* env, jclass cls, j
 		flags |= KBD_FLAGS_DOWN;
 	else
 		flags |= KBD_FLAGS_RELEASE;
-	freerdp_input_send_keyboard_event(q->instance->input, flags, (UINT16)scancode);
+	freerdp_input_send_keyboard_event(q->instance->context->input, flags, (UINT16)scancode);
 }
 
 JNIEXPORT void JNICALL
@@ -1030,11 +1356,11 @@ Java_com_qiao_remotedesk_rdp_FreeRdpSession_nativeUnicode(JNIEnv* env, jclass cl
 	WINPR_UNUSED(env);
 	WINPR_UNUSED(cls);
 	qrdp_t* q = (qrdp_t*)(intptr_t)h;
-	if (!q || !q->instance || !q->instance->input || q->state != ST_CONNECTED)
+	if (!q || !q->instance || !q->instance->context->input || q->state != ST_CONNECTED)
 		return;
 
 	UINT16 flags = down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
-	freerdp_input_send_unicode_keyboard_event(q->instance->input, flags, (UINT16)codeUnit);
+	freerdp_input_send_unicode_keyboard_event(q->instance->context->input, flags, (UINT16)codeUnit);
 }
 
 /*

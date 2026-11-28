@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NDK=/d/ZTESOFT/AndroidDev/sdk/ndk/25.2.9519653
 CLANG="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android26-clang"
 FR="$ROOT/tools/freerdp-src"
-FRB="$FR/build-android"
+FRB="$FR/build-android-3"
 SSL="$ROOT/tools/openssl-android"
 OUT="$ROOT/app/src/main/jniLibs/arm64-v8a"
 
@@ -18,9 +18,9 @@ mkdir -p "$OUT"
 
 # 收集全部 FreeRDP 静态库（核心 + 客户端 + winpr + 各通道）
 LIBS=""
-for f in "$FRB/libfreerdp/libfreerdp2.a" \
-         "$FRB/client/common/libfreerdp-client2.a" \
-         "$FRB/winpr/libwinpr/libwinpr2.a"; do
+for f in "$FRB/libfreerdp/libfreerdp3.a" \
+         "$FRB/client/common/libfreerdp-client3.a" \
+         "$FRB/winpr/libwinpr/libwinpr3.a"; do
     if [ ! -f "$f" ]; then
         echo "缺少静态库: $f" >&2
         exit 1

@@ -214,6 +214,25 @@ public class SessionView extends FrameLayout {
         }
     }
 
+    /** 主机标题（含用户名/别名），供全局气泡的状态提示复用。 */
+    public String profileTitle() {
+        return p.displayTitle();
+    }
+
+    /** 全局屏幕键盘转发：按键发到本会话的远端。 */
+    public void tapRemoteKey(int keyCode) {
+        if (remote != null) {
+            remote.tapKey(OnScreenKeyboard.normalize(keyCode));
+        }
+    }
+
+    /** 全局屏幕键盘转发：修饰键按下 / 松开。 */
+    public void holdRemoteKey(int keyCode, boolean down) {
+        if (remote != null) {
+            remote.holdKey(OnScreenKeyboard.normalize(keyCode), down);
+        }
+    }
+
     public String endpoint() {
         return tunnel == null ? "（隧道未就绪）" : tunnel.bindAddress() + ":" + tunnel.localPort();
     }
@@ -253,8 +272,8 @@ public class SessionView extends FrameLayout {
         head.setGravity(Gravity.CENTER);
         center.addView(head);
         TextView desc = Theme.label(c,
-                "本应用已建立到目标主机的代理隧道，远端画面由内嵌 FreeRDP 在应用内渲染。\n"
-                        + "下面是本次会话使用的回环隧道地址；连接状态与诊断信息见下方。",
+                "远端画面由内嵌 FreeRDP 在应用内渲染。\n"
+                        + "连接状态与诊断信息见下方。",
                 0xFF9AA8BC, R.dimen.text_body);
         desc.setGravity(Gravity.CENTER);
         desc.setPadding(0, Theme.dp(c, 14), 0, Theme.dp(c, 14));
@@ -266,17 +285,6 @@ public class SessionView extends FrameLayout {
         center.addView(addr);
         endpointLine.setTag(addr);
 
-        LinearLayout buttons = Theme.horizontal(c);
-        buttons.setGravity(Gravity.CENTER);
-        android.widget.Button copy = Theme.button(c, "复制隧道地址", Theme.BTN_DARK);
-        copy.setOnClickListener(new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                cb.onCopy(endpoint());
-            }
-        });
-        buttons.addView(copy);
-        center.addView(buttons);
 
         LinearLayout bottomButtons = Theme.horizontal(c);
         bottomButtons.setGravity(Gravity.CENTER);
@@ -332,7 +340,8 @@ public class SessionView extends FrameLayout {
             }
 
         });
-        // 高度由用户拖动上边缘决定，读取上次保存值；底边固定，变高时向上扩展
+        // 初始铺满画面宽度、居中贴底；键盘自己在第一次布局后换成明确的 left/top/宽高，
+        // 之后拖出来的宽度与位置由它自己记（见 OnScreenKeyboard.restoreLayout）
         LayoutParams klp = new LayoutParams(LayoutParams.MATCH_PARENT,
                 keyboard.savedHeight(), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         klp.leftMargin = Theme.dp(c, 12);
@@ -713,13 +722,6 @@ public class SessionView extends FrameLayout {
                 closeToolbar();
             }
         });
-        addItem("复制隧道地址", false, new OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                cb.onCopy(endpoint());
-                closeToolbar();
-            }
-        });
     }
 
     /** 气泡菜单「键盘」是单击开关：不展开二级列表，显示时本项文字蓝色高亮。 */
@@ -738,7 +740,7 @@ public class SessionView extends FrameLayout {
             }
         }
         closeToolbar();
-        cb.onStatus(keyboardVisible ? "屏幕键盘已显示" : "屏幕键盘已隐藏",
+        cb.onStatus(keyboardVisible ? "屏幕键盘已显示（顶部把手可移动，两侧可调宽）" : "屏幕键盘已隐藏",
                 keyboardVisible ? Theme.OK : Theme.TEXT_DARK);
     }
 
@@ -944,6 +946,8 @@ public class SessionView extends FrameLayout {
                 if (remote != null) {
                     remote.setVisibility(VISIBLE);
                     remote.requestFocus();
+                    // 换会话时先回到内置箭头，等服务端真正下发指针形状再切换。
+                    remote.setRemotePointer(null);
                 }
                 if (statusLine != null) {
                     statusLine.setText(p.displayTitle() + "  " + width + " × " + height);
@@ -967,6 +971,13 @@ public class SessionView extends FrameLayout {
             }
 
             @Override
+            public void onRemotePointer(int[] pointer) {
+                if (remote != null) {
+                    remote.setRemotePointer(pointer);
+                }
+            }
+
+            @Override
             public void onLog(String message) {
                 cb.onLog(message);
             }
@@ -984,15 +995,18 @@ public class SessionView extends FrameLayout {
 
         rdpSession = s;
         if (remote != null) {
+            // 远程缩放通过缩小请求桌面、本地铺满实现放大；把同一因子传给指针，
+            // 避免 150% 缩放时画面放大而指针相对变小。
+            remote.setDisplayScale(p.options.desktopScale / 100f);
             remote.setSession(s);
-            remote.setStatus("正在连接 " + p.host + " …", true);
+            remote.setStatus("正在建立远程桌面连接…", true);
             remote.setVisibility(VISIBLE);
         }
         if (centerPane != null) {
             centerPane.setVisibility(GONE);
         }
         if (statusLine != null) {
-            statusLine.setText("正在连接 " + p.displayTitle() + " …");
+            statusLine.setText("正在建立远程桌面连接…");
         }
         s.start();
     }

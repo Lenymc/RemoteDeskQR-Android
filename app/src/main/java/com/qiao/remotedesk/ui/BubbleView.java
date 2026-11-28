@@ -41,6 +41,8 @@ public class BubbleView extends View {
     private boolean dragging;
     private long downTime;
     private int clicks;
+    /** 简化交互：单击立即回调，不等双击窗口，也不区分长按（全局浮层用）。 */
+    private boolean simpleClick;
     private final Runnable clickTask = new Runnable() {
         @Override
         public void run() {
@@ -74,6 +76,18 @@ public class BubbleView extends View {
         borderColor = color;
         applyColors();
         invalidate();
+    }
+
+    /** 切换气泡填充色（跟随当前选中主机的卡片颜色）。 */
+    public void setCardColor(int color) {
+        cardColor = color;
+        applyColors();
+        invalidate();
+    }
+
+    /** 切换「单击立即响应」模式：全局浮层不需要双击 / 长按语义，避免延迟与误判。 */
+    public void setSimpleClick(boolean simple) {
+        simpleClick = simple;
     }
 
     /** @param value 透明程度 0~0.9；内部换算成不透明度绘制，方向不再反。 */
@@ -145,6 +159,13 @@ public class BubbleView extends View {
                 return true;
             case MotionEvent.ACTION_UP:
                 if (dragging) {
+                    return true;
+                }
+                if (simpleClick) {
+                    // 全局浮层：按下抬起即切换键盘，不做长按 / 双击判定
+                    if (System.currentTimeMillis() - downTime <= 800) {
+                        cb.onAction(ACT_MINIMIZE);
+                    }
                     return true;
                 }
                 if (System.currentTimeMillis() - downTime > 600) {

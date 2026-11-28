@@ -30,7 +30,7 @@ public class RemoteView extends View {
     private final RectF dstRect = new RectF();
 
     private FreeRdpSession session;
-    private String statusText = "正在连接…";
+    private String statusText = "正在建立远程桌面连接…";
     private boolean showStatus = true;
 
     private float lastX = -1;
@@ -77,6 +77,37 @@ public class RemoteView extends View {
     private final Paint cursorShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint cursorFill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint cursorEdge = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /** 服务端下发的真实光标形状；为 null 时用内置小箭头兜底。 */
+    private Bitmap remotePointerBitmap;
+    /** 缓存服务端原始指针数据，视图缩放变化时据此按新 zoom 重建图标。 */
+    private int[] remotePointerData;
+    /** 上次构建指针图标时使用的 zoom，用于检测缩放变化。 */
+    private float pointerZoom = 1f;
+    /**
+     * 「远程缩放」因子（desktopScale/100）。该模式通过缩小请求桌面、本地铺满实现放大，
+     * userZoom 仍为 1，因此指针需另外乘这个因子才能与画面同步放大。
+     */
+    private float displayScale = 1f;
+
+    /**
+     * 指针统一尺寸基准（dp，按最长边算）。服务端常见 32×32，记事本 / WPS 等窗口
+     * 还会下发 48×48、64×64 的主题光标，统一归一到同一视觉尺寸。
+     * 用 dp 而非固定物理像素：位图按 setDensity(densityDpi) 1:1 显示，若目标写成固定 px，
+     * 系统显示缩放调到 150% 时其它 UI 按 dp 放大、指针却不变，看起来就「反而更小」。
+     * 目标是 dp×density 的物理像素，指针随系统缩放等比变化。
+     */
+    private static final float REMOTE_POINTER_MAX_DP = 9.5f;
+
+    /**
+     * 在统一基准之上的视觉放大系数。9.5dp 的基准偏小，长距离移动时不易扫到，
+     * 按用户要求整体放大：先 ×1.5，再在此基础上追加 20%（1.5 × 1.2 = 1.8）。
+     * 与 userZoom / displayScale 相乘后依然跟随画面缩放，只是整体更醒目。
+     */
+    private static final float REMOTE_POINTER_SCALE = 1.8f;
+
+    /** 缩放上限：目标尺寸超过源位图时允许轻度上采样，否则放大系数会被源图尺寸吃掉。 */
+    private static final float REMOTE_POINTER_MAX_UPSCALE = 2f;
 
     // ---------------- 本地视图缩放 / 平移（只影响本机绘制，不动远端分辨率） ----------------
     private static final float MIN_ZOOM = 0.5f;
@@ -141,9 +172,8 @@ public class RemoteView extends View {
         cursorFill.setStyle(Paint.Style.FILL);
         cursorEdge.setColor(0xFF14202C);
         cursorEdge.setStyle(Paint.Style.STROKE);
-        cursorEdge.setStrokeWidth(Theme.dp(c, 1));
+        cursorEdge.setStrokeWidth(Theme.dp(c, 1) * 0.7f);
         cursorEdge.setStrokeJoin(Paint.Join.ROUND);
-        applySmallPointerIcon();
     }
 
     public void setSession(FreeRdpSession s) {
@@ -165,6 +195,11 @@ public class RemoteView extends View {
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
+        // 视图缩放变化时按新 zoom 重建指针图标（覆盖 setZoom / 捏合 / resetView 所有路径）。
+        // 指针不属于画面矩阵，需显式同步缩放，否则画面放大后指针相对变小。
+        if (remotePointerData != null && Math.abs(pointerZoom - userZoom) > 0.02f) {
+            applyPointerBitmap(remotePointerData);
+        }
         Bitmap bmp = session == null ? null : session.bitmap();
         computeDst();
         if (bmp == null || bmp.isRecycled() || dstRect.isEmpty()) {
@@ -287,6 +322,17 @@ public class RemoteView extends View {
         return userZoom;
     }
 
+    /** 设置「远程缩放」因子（desktopScale/100），用于同步放大指针图标。 */
+    public void setDisplayScale(float scale) {
+        float s = scale > 0 ? scale : 1f;
+        if (Math.abs(s - displayScale) < 0.001f) {
+            return;
+        }
+        displayScale = s;
+        applyPointerBitmap(remotePointerData);
+        invalidate();
+    }
+
     /** 工具栏「视图」用：只改本地缩放矩阵，不动远端分辨率、不重连。 */
     public void setZoom(float z) {
         userZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
@@ -398,46 +444,85 @@ public class RemoteView extends View {
         canvas.drawPath(p, cursorEdge);
     }
 
-    /** 外接鼠标的系统默认箭头偏大，给本视图换成自绘的小箭头（不支持时自动忽略）。 */
-    private void applySmallPointerIcon() {
+    /**
+     * 服务端下发的指针形状：[seq, valid, w, h, hotX, hotY, ARGB...]。
+     * 形态完全使用远程 Windows 主机下发的位图（浏览器 I 型、窗口边界拖动箭头等都由主机决定）；
+     * 只有服务端没有形状（SYSPTR_NULL / DEFAULT）时才退回 Android 系统箭头，不再自绘指针。
+     * 注意像素数组从下标 6 开始，早期代码从 5 读取导致整图错位一行。
+     */
+    public void setRemotePointer(int[] p) {
+        // 缓存原始数据，视图缩放变化时能按新 zoom 重建；无效数据退回系统箭头
+        boolean usable = p != null && p.length >= 6 && p[1] != 0
+                && p[2] > 0 && p[3] > 0 && p[2] <= 256 && p[3] <= 256
+                && p.length >= 6 + p[2] * p[3];
+        remotePointerData = usable ? p : null;
+        applyPointerBitmap(p);
+    }
+
+    /**
+     * 按当前视图缩放把服务端指针转成 PointerIcon。指针本身是屏幕层元素，
+     * 不随画面矩阵缩放，因此这里显式乘 userZoom：画面放大 150% 时指针同步放大，
+     * 避免「显示缩放后指针反而更小」。
+     */
+    private void applyPointerBitmap(int[] p) {
+        if (remotePointerBitmap != null) {
+            remotePointerBitmap.recycle();
+            remotePointerBitmap = null;
+        }
+        if (p == null || p.length < 6 || p[1] == 0) {
+            applySystemArrow();
+            return;
+        }
+        int w = p[2];
+        int h = p[3];
+        if (w <= 0 || h <= 0 || w > 256 || h > 256 || p.length < 6 + w * h) {
+            applySystemArrow();
+            return;
+        }
+        boolean anyVisible = false;
+        for (int i = 6, end = 6 + w * h; i < end; i++) {
+            if ((p[i] >>> 24) != 0) {
+                anyVisible = true;
+                break;
+            }
+        }
+        if (!anyVisible) {
+            applySystemArrow();
+            return;
+        }
         try {
-            float d = getResources().getDisplayMetrics().density;
-            float u = d;
-            float stroke = 1.0f * d;
-            float shadow = 2.0f * d;
-            // 四周留白：原来路径从 x=0 起笔，描边向外扩的一半被 Bitmap 左边界裁掉，
-            // 左侧等于没有边框线，白色箭头直接和白色背景糊在一起。
-            float pad = Math.max(3f * d, shadow * 0.5f + stroke);
-            int size = Math.max(12, Math.round(18 * u + 2 * pad));
-            Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
-            Canvas cv = new Canvas(bmp);
-            Path arrow = new Path();
-            arrow.moveTo(pad, pad);
-            arrow.lineTo(pad, pad + 13 * u);
-            arrow.lineTo(pad + 3.2f * u, pad + 10 * u);
-            arrow.lineTo(pad + 6 * u, pad + 15.2f * u);
-            arrow.lineTo(pad + 8.2f * u, pad + 14 * u);
-            arrow.lineTo(pad + 5.4f * u, pad + 8.8f * u);
-            arrow.lineTo(pad + 10 * u, pad + 8.5f * u);
-            arrow.close();
-            Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            shadowPaint.setColor(0x26000000);
-            shadowPaint.setStyle(Paint.Style.STROKE);
-            shadowPaint.setStrokeWidth(shadow);
-            shadowPaint.setStrokeJoin(Paint.Join.ROUND);
-            Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-            fill.setColor(0xFFFFFFFF);
-            fill.setStyle(Paint.Style.FILL);
-            Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
-            edge.setColor(0xFF14202C);
-            edge.setStyle(Paint.Style.STROKE);
-            edge.setStrokeWidth(stroke);
-            edge.setStrokeJoin(Paint.Join.ROUND);
-            cv.drawPath(arrow, shadowPaint);
-            cv.drawPath(arrow, fill);
-            cv.drawPath(arrow, edge);
-            // 热点跟着箭头尖端一起平移，点击位置仍精确对应指尖
-            setPointerIcon(PointerIcon.create(bmp, pad, pad));
+            Bitmap raw = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            raw.setPixels(p, 6, w, 0, 0, w, h);
+            // 统一基准（dp）× 屏幕密度 × 视觉放大 × 本地视图缩放 × 远程缩放。宽高同系数，热点同比换算。
+            float density = getResources().getDisplayMetrics().density;
+            float targetPx = REMOTE_POINTER_MAX_DP * REMOTE_POINTER_SCALE * density
+                    * Math.max(0.5f, userZoom) * Math.max(0.5f, displayScale);
+            float scale = Math.min(REMOTE_POINTER_MAX_UPSCALE,
+                    targetPx / (float) Math.max(w, h));
+            int sw = Math.max(1, Math.round(w * scale));
+            int sh = Math.max(1, Math.round(h * scale));
+            Bitmap bmp = raw;
+            if (sw != w || sh != h) {
+                bmp = Bitmap.createScaledBitmap(raw, sw, sh, true);
+                if (bmp != raw) {
+                    raw.recycle();
+                }
+            }
+            bmp.setDensity(getResources().getDisplayMetrics().densityDpi);
+            int hx = Math.max(0, Math.min(bmp.getWidth() - 1, Math.round(p[4] * scale)));
+            int hy = Math.max(0, Math.min(bmp.getHeight() - 1, Math.round(p[5] * scale)));
+            remotePointerBitmap = bmp;
+            pointerZoom = userZoom;
+            setPointerIcon(PointerIcon.create(bmp, hx, hy));
+        } catch (Throwable t) {
+            applySystemArrow();
+        }
+    }
+
+    /** 服务端没有下发形状时退回 Android 系统箭头，不使用自绘指针。 */
+    private void applySystemArrow() {
+        try {
+            setPointerIcon(PointerIcon.getSystemIcon(getContext(), PointerIcon.TYPE_ARROW));
         } catch (Throwable ignored) {
         }
     }

@@ -8,13 +8,20 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -31,6 +38,7 @@ import com.qiao.remotedesk.net.TunnelServer;
 import com.qiao.remotedesk.net.TunnelService;
 import com.qiao.remotedesk.ui.BubbleView;
 import com.qiao.remotedesk.ui.HomeView;
+import com.qiao.remotedesk.ui.OnScreenKeyboard;
 import com.qiao.remotedesk.ui.ProfileEditorView;
 import com.qiao.remotedesk.ui.SessionView;
 import com.qiao.remotedesk.ui.SettingsView;
@@ -96,8 +104,19 @@ public class MainActivity extends Activity implements
     private LinearLayout statusActions;
     private TextView statusText;
     private FrameLayout contentHost;
+    private FrameLayout rootFrame;
     private Button btnMaximize;
     private Button btnFullscreen;
+
+    /** 全局气泡与全局屏幕键盘：叠在根布局上，主页 / 设置 / 编辑页也常驻。 */
+    private BubbleView globalBubble;
+    private OnScreenKeyboard globalKeyboard;
+    private boolean globalKeyboardVisible;
+    /** 分隔条拖动起点：手指 X 与侧栏初始像素宽度。 */
+    private float splitDownX;
+    private int splitDownWidth;
+    private boolean splitDragging;
+    private long lastSplitTap;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -134,10 +153,14 @@ public class MainActivity extends Activity implements
         statusActions = findViewById(R.id.status_actions);
         statusText = findViewById(R.id.status_text);
         contentHost = findViewById(R.id.content_host);
+        rootFrame = findViewById(R.id.root);
 
         buildTopActions();
         buildStatusActions();
         buildSideActions();
+        showVersionInStatusBar();
+        applySidebarWidth();
+        installSplitterDrag();
         statusText.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -150,6 +173,7 @@ public class MainActivity extends Activity implements
         activeKey = KEY_HOME;
         refreshTabs();
         rebuildSidebar();
+        buildGlobalOverlay();
         applyChrome();
         askNotificationPermission();
         setStatus("未连接", Theme.TEXT_DARK);
@@ -211,28 +235,6 @@ public class MainActivity extends Activity implements
             }
         });
         topActions.addView(settings);
-        if (swDp >= 720) {
-            Button test = Theme.button(c, "测试连通性", Theme.BTN_DARK);
-            test.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    if (selected != null) {
-                        testConnectivity(selected);
-                    }
-                }
-            });
-            topActions.addView(test);
-        }
-        Button connect = Theme.button(c, "连接", Theme.BTN_PRIMARY);
-        connect.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (selected != null) {
-                    connectProfile(selected, false);
-                }
-            }
-        });
-        topActions.addView(connect);
     }
 
     private void buildStatusActions() {
@@ -409,6 +411,8 @@ public class MainActivity extends Activity implements
             }
         }
         refreshTabsColorsOnly();
+        // 气泡 / 全局键盘的显隐跟随页面类型：会话页交给 SessionView，其余页面用全局浮层
+        updateGlobalOverlay();
     }
 
     private void refreshTabsColorsOnly() {
@@ -446,6 +450,101 @@ public class MainActivity extends Activity implements
 
     // ---------------------------------------------------------------- 侧栏
 
+    /** 恢复上次拖出来的侧栏宽度；未设置过则沿用布局资源里的默认值。 */
+    private void applySidebarWidth() {
+        int px = ui.sidebarWidthDp > 0
+                ? Theme.dp(this, ui.sidebarWidthDp)
+                : getResources().getDimensionPixelSize(R.dimen.sidebar_width);
+        setSidebarWidthPx(px);
+    }
+
+    /**
+     * 侧栏宽度上下限：至少放得下「主机名 + 拖动把手」，最多不超过屏幕一半、
+     * 也不超过 420dp，避免把内容区挤没。返回值已做整数取整。
+     */
+    private int clampSidebarWidthPx(int px) {
+        int min = Theme.dp(this, 132);
+        int screenMax = getResources().getDisplayMetrics().widthPixels / 2;
+        int max = Math.min(Theme.dp(this, 420), Math.max(min, screenMax));
+        return Math.max(min, Math.min(max, px));
+    }
+
+    private void setSidebarWidthPx(int px) {
+        if (sidebar == null) {
+            return;
+        }
+        int w = clampSidebarWidthPx(px);
+        ViewGroup.LayoutParams lp = sidebar.getLayoutParams();
+        if (lp == null) {
+            return;
+        }
+        if (lp.width == w) {
+            return;
+        }
+        lp.width = w;
+        sidebar.setLayoutParams(lp);
+    }
+
+    /** 双击分隔条时恢复默认宽度：清掉记住的 dp 值，重新用布局资源。 */
+    private void resetSidebarWidth() {
+        ui.sidebarWidthDp = 0;
+        store.saveUiState(ui);
+        setSidebarWidthPx(getResources().getDimensionPixelSize(R.dimen.sidebar_width));
+        setStatus("侧栏宽度已恢复默认", Theme.OK);
+    }
+
+    /**
+     * 拖动侧栏与内容区之间的分隔条调整侧栏宽度。
+     * 触摸热区 6dp（居中 2dp 黑色细线），松手后把宽度按 dp 写入 ui.json；双击恢复默认。
+     */
+    private void installSplitterDrag() {
+        if (splitter == null) {
+            return;
+        }
+        splitter.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        // 双击分隔条：恢复布局资源里的默认宽度（把记住的自定义值清掉）
+                        long now = System.currentTimeMillis();
+                        if (now - lastSplitTap < 500) {
+                            lastSplitTap = 0;
+                            resetSidebarWidth();
+                            return true;
+                        }
+                        lastSplitTap = now;
+                        splitDownX = ev.getRawX();
+                        splitDownWidth = sidebar.getWidth() > 0
+                                ? sidebar.getWidth()
+                                : getResources().getDimensionPixelSize(R.dimen.sidebar_width);
+                        splitDragging = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if (!splitDragging
+                                && Math.abs(ev.getRawX() - splitDownX) < Theme.dp(MainActivity.this, 2)) {
+                            return true;
+                        }
+                        splitDragging = true;
+                        setSidebarWidthPx((int) (splitDownWidth + (ev.getRawX() - splitDownX)));
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        if (splitDragging) {
+                            splitDragging = false;
+                            ui.sidebarWidthDp = Math.round(sidebar.getWidth()
+                                    / getResources().getDisplayMetrics().density);
+                            store.saveUiState(ui);
+                            setStatus("侧栏宽度已保存（" + ui.sidebarWidthDp + "dp）", Theme.OK);
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+    }
+
     private void rebuildSidebar() {
         if (sessionList == null) {
             return;
@@ -473,7 +572,16 @@ public class MainActivity extends Activity implements
             first.addView(dot);
             TextView name = Theme.label(this, p.displayTitle(), Theme.TEXT_LIGHT, R.dimen.text_body);
             name.setSingleLine(true);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+            name.setLayoutParams(nlp);
             first.addView(name);
+            // 拖动把手：长按后上下拖动改变侧栏主机顺序（顺序即 profiles 列表顺序）
+            TextView grip = Theme.label(this, "⠿", Theme.MUTED, R.dimen.text_body);
+            grip.setPadding(Theme.dp(this, 8), 0, 0, 0);
+            grip.setTag(p);
+            grip.setOnTouchListener(new GripTouch());
+            first.addView(grip);
             item.addView(first);
             TextView addr = Theme.label(this, p.targetEndpoint(), Theme.MUTED, R.dimen.text_small);
             addr.setSingleLine(true);
@@ -489,10 +597,15 @@ public class MainActivity extends Activity implements
                 public void onClick(View v) {
                     selected = p;
                     rebuildSidebar();
+                    syncGlobalBubbleStyle();
                     if (isRunning(p)) {
+                        // 已连接：直接切到该主机的远程画面
                         openSessionTab(p, SessionManager.get().get(p.id));
                     } else {
-                        openEditorTab(p);
+                        // 未连接：不打开配置页，回到主页；需要编辑走长按菜单「编辑」
+                        activeKey = KEY_HOME;
+                        refreshTabs();
+                        setStatus(p.displayTitle() + " 尚未连接（长按可编辑或连接）", Theme.TEXT_DARK);
                     }
                 }
             });
@@ -518,8 +631,374 @@ public class MainActivity extends Activity implements
         }
     }
 
+    /**
+     * 侧栏主机排序拖动把手。按下后让整行跟随手指浮动，按手指 Y 把该行实时插入到
+     * 新的位置；松手时按最终位置重排 profiles 并落盘。仅拦截把手触摸，不影响
+     * 整行的点击（打开会话）和长按（弹出菜单）。
+     */
+    private class GripTouch implements View.OnTouchListener {
+        private View row;              // 被拖动的整行（sessionList 的直接子 View）
+        private ConnectionProfile dragged;
+        private float downY;
+        private boolean dragging;
+        private int targetIndex;       // 松手后要插入的下标
+
+        @Override
+        public boolean onTouch(View v, MotionEvent ev) {
+            if (row == null) {
+                View first = (View) v.getParent();
+                if (first == null || !(first.getParent() instanceof View)) {
+                    return false;
+                }
+                row = (View) first.getParent();
+                dragged = (ConnectionProfile) v.getTag();
+            }
+            switch (ev.getAction()) {
+                case MotionEvent.ACTION_DOWN:
+                    downY = ev.getRawY();
+                    dragging = false;
+                    targetIndex = -1;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (!dragging && Math.abs(ev.getRawY() - downY) < Theme.dp(MainActivity.this, 8)) {
+                        return false;
+                    }
+                    if (!dragging) {
+                        dragging = true;
+                    }
+                    // 只算目标下标并高亮，不在这里改动 View 树（触摸回调里 remove/add
+                    // 正在被触摸的子 View 会让 ViewRootImpl 遍历时崩在 dispatchCollectViewAttributes）
+                    targetIndex = indexAtY(ev.getRawY());
+                    highlightTarget(targetIndex);
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (dragging) {
+                        final int to = targetIndex;
+                        final ConnectionProfile item = dragged;
+                        // 延迟到下一帧再重建列表，彻底避开当前触摸事件的分发流程
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                commitOrder(item, to);
+                            }
+                        });
+                    }
+                    dragging = false;
+                    row = null;
+                    dragged = null;
+                    targetIndex = -1;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        /** 按手指 Y 计算应插入的下标（排除被拖行本身）。 */
+        private int indexAtY(float rawY) {
+            int from = sessionList.indexOfChild(row);
+            if (from < 0) {
+                return -1;
+            }
+            int to = 0;
+            for (int i = 0; i < sessionList.getChildCount(); i++) {
+                if (i == from) {
+                    continue;
+                }
+                View other = sessionList.getChildAt(i);
+                int[] loc = new int[2];
+                other.getLocationOnScreen(loc);
+                int mid = loc[1] + other.getHeight() / 2;
+                if (rawY > mid) {
+                    to++;
+                }
+            }
+            return to;
+        }
+
+        /** 用背景色提示当前会插入到的位置，不改动列表结构。 */
+        private void highlightTarget(int to) {
+            for (int i = 0; i < sessionList.getChildCount(); i++) {
+                View child = sessionList.getChildAt(i);
+                child.setBackgroundColor(i == to ? Theme.TOP_ALT : Theme.SIDE);
+            }
+        }
+
+        /** 重排 profiles 并保存，随后重建侧栏。运行在 main.post 中，不在触摸回调内。 */
+        private void commitOrder(ConnectionProfile item, int to) {
+            if (item == null || to < 0) {
+                rebuildSidebar();
+                return;
+            }
+            int oldIndex = indexOfProfile(item);
+            if (oldIndex >= 0 && to != oldIndex) {
+                profiles.remove(oldIndex);
+                profiles.add(to, item);
+                store.save(profiles);
+                setStatus("主机顺序已调整", Theme.OK);
+            }
+            rebuildSidebar();
+        }
+    }
+
+    private int indexOfProfile(ConnectionProfile p) {
+        for (int i = 0; i < profiles.size(); i++) {
+            if (profiles.get(i).id.equals(p.id)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private boolean hasActiveSession() {
         return !SessionManager.get().activeIds().isEmpty();
+    }
+
+    // ---------------------------------------------------------------- 全局气泡 / 屏幕键盘
+
+    /**
+     * 全局悬浮层：气泡与屏幕键盘挂在根布局上，不随标签页销毁。
+     * 远程会话页里气泡由 SessionView 自己渲染（与工具栏菜单联动），这里只在
+     * 主页 / 设置 / 配置编辑页显示，视觉上同一个气泡、切页不消失。
+     */
+    private void buildGlobalOverlay() {
+        if (rootFrame == null) {
+            return;
+        }
+        globalKeyboard = new OnScreenKeyboard(this, new OnScreenKeyboard.Sink() {
+            @Override
+            public void tapKey(int keyCode) {
+                // 设置 / 编辑页里有输入框时，按键直接打进当前焦点输入框；
+                // 否则转发给最近一个已连接的远程会话。
+                if (typeIntoFocusedInput(keyCode)) {
+                    return;
+                }
+                SessionView sv = activeSessionView();
+                if (sv != null) {
+                    sv.tapRemoteKey(keyCode);
+                }
+            }
+
+            @Override
+            public void holdKey(int keyCode, boolean down) {
+                // 本地输入需要跟踪 Shift 状态，远程会话则原样转发修饰键
+                localMeta = down
+                        ? (localMeta | metaFor(keyCode))
+                        : (localMeta & ~metaFor(keyCode));
+                SessionView sv = activeSessionView();
+                if (sv != null) {
+                    sv.holdRemoteKey(keyCode, down);
+                }
+            }
+        });
+        FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, globalKeyboard.savedHeight(),
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        klp.leftMargin = Theme.dp(this, 12);
+        klp.rightMargin = Theme.dp(this, 12);
+        klp.bottomMargin = Theme.dp(this, 8);
+        globalKeyboard.setVisibility(View.GONE);
+        rootFrame.addView(globalKeyboard, klp);
+
+        globalBubble = new BubbleView(this, new BubbleView.Callback() {
+            @Override
+            public void onAction(int action) {
+                if (action == BubbleView.ACT_MENU) {
+                    // 长按：回到已连接的远程画面
+                    if (!focusAnySession()) {
+                        setStatus("没有已连接的会话", Theme.FAIL);
+                    }
+                    return;
+                }
+                // 单击 / 双击：在这类页面里唯一有意义的动作就是开合屏幕键盘
+                toggleGlobalKeyboard();
+            }
+
+            @Override
+            public void onMove(float translationY) {
+                // 气泡拖动位置只影响自身，全局层没有需要同步的菜单
+            }
+        }, ui.bubbleDiameter, selected == null ? Theme.ACCENT
+                : CardColors.parseColor(selected.cardColor, selected.id));
+        // 非会话页只需要一个「开合屏幕键盘」的快捷入口，单击立即生效
+        globalBubble.setSimpleClick(true);
+        applyGlobalBubbleStyle();
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+        rootFrame.addView(globalBubble, blp);
+        globalBubble.bringToFront();
+        updateGlobalOverlay();
+    }
+
+    /** 把设置里的直径 / 透明度 / 描边色同步到全局气泡。 */
+    private void applyGlobalBubbleStyle() {
+        if (globalBubble == null) {
+            return;
+        }
+        globalBubble.setDiameterDp(ui.bubbleDiameter);
+        globalBubble.setOpacity(ui.bubbleOpacity);
+        globalBubble.setCardColor(selected == null
+                ? Theme.ACCENT : CardColors.parseColor(selected.cardColor, selected.id));
+        if (ui.bubbleBorderColorHex != null && !ui.bubbleBorderColorHex.isEmpty()) {
+            try {
+                globalBubble.setBorderColor(Color.parseColor(ui.bubbleBorderColorHex));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 选中主机或气泡设置变化后调用，保持全局气泡跟当前主机颜色一致。 */
+    private void syncGlobalBubbleStyle() {
+        applyGlobalBubbleStyle();
+    }
+
+    /** 当前标签是远程会话页时隐藏全局气泡 / 键盘，交给 SessionView 自己那套。 */
+    private void updateGlobalOverlay() {
+        boolean sessionPage = false;
+        for (Tab t : tabs) {
+            if (t.key.equals(activeKey)) {
+                sessionPage = t.kind == KIND_SESSION;
+                break;
+            }
+        }
+        if (sessionPage && globalKeyboardVisible) {
+            globalKeyboardVisible = false;
+            if (globalKeyboard != null) {
+                globalKeyboard.releaseAllModifiers();
+                globalKeyboard.setVisibility(View.GONE);
+            }
+        }
+        if (globalBubble != null) {
+            globalBubble.setVisibility(sessionPage ? View.GONE : View.VISIBLE);
+        }
+        if (!sessionPage && globalKeyboard != null && globalKeyboard.getVisibility() == View.VISIBLE) {
+            globalKeyboard.bringToFront();
+            if (globalBubble != null) {
+                globalBubble.bringToFront();
+            }
+        }
+    }
+
+    private void toggleGlobalKeyboard() {
+        if (globalKeyboard == null) {
+            return;
+        }
+        globalKeyboardVisible = !globalKeyboardVisible;
+        if (globalKeyboardVisible) {
+            // 避免系统输入法键盘和自绘屏幕键盘同时顶上来，占掉半屏
+            hideSystemKeyboard();
+            globalKeyboard.setVisibility(View.VISIBLE);
+            globalKeyboard.bringToFront();
+            if (globalBubble != null) {
+                globalBubble.bringToFront();
+            }
+            SessionView sv = activeSessionView();
+            String target = sv != null ? sv.profileTitle()
+                    : (getCurrentFocus() instanceof EditText ? "当前输入框" : null);
+            setStatus(target != null
+                            ? "屏幕键盘已显示（发送到 " + target + "）"
+                            : "屏幕键盘已显示（先连接主机或点一下输入框）",
+                    target != null ? Theme.OK : Theme.WARN);
+        } else {
+            globalKeyboard.releaseAllModifiers();
+            globalKeyboard.setVisibility(View.GONE);
+            setStatus("屏幕键盘已隐藏", Theme.TEXT_DARK);
+        }
+    }
+
+    private void hideSystemKeyboard() {
+        try {
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                            getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 本地输入框的修饰键状态（屏幕键盘的 Shift / Ctrl / Alt 按下情况）。 */
+    private int localMeta;
+
+    private static int metaFor(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_SHIFT_LEFT:
+            case KeyEvent.KEYCODE_SHIFT_RIGHT:
+                return KeyEvent.META_SHIFT_ON;
+            case KeyEvent.KEYCODE_CTRL_LEFT:
+            case KeyEvent.KEYCODE_CTRL_RIGHT:
+                return KeyEvent.META_CTRL_ON;
+            case KeyEvent.KEYCODE_ALT_LEFT:
+            case KeyEvent.KEYCODE_ALT_RIGHT:
+                return KeyEvent.META_ALT_ON;
+            default:
+                return 0;
+        }
+    }
+
+    /**
+     * 设置 / 编辑页的屏幕键盘输入：当前焦点是 EditText 时把按键直接提交给输入框，
+     * 否则返回 false 交给远程会话。这样同一套屏幕键盘在本地页面和远程画面都能用。
+     */
+    private boolean typeIntoFocusedInput(int keyCode) {
+        View focus = getCurrentFocus();
+        if (!(focus instanceof EditText)) {
+            return false;
+        }
+        EditText et = (EditText) focus;
+        InputConnection ic = et.onCreateInputConnection(new EditorInfo());
+        if (ic == null) {
+            return false;
+        }
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DEL:
+                ic.deleteSurroundingText(1, 0);
+                return true;
+            case KeyEvent.KEYCODE_ENTER:
+                ic.commitText("\n", 1);
+                return true;
+            case KeyEvent.KEYCODE_TAB:
+            case KeyEvent.KEYCODE_ESCAPE:
+                return true;
+            default:
+                break;
+        }
+        KeyEvent ev = new KeyEvent(KeyEvent.ACTION_DOWN, keyCode);
+        int unicode = ev.getUnicodeChar(localMeta);
+        if (unicode != 0) {
+            ic.commitText(new String(Character.toChars(unicode)), 1);
+        }
+        return true;
+    }
+
+    /** 找一个仍在连接中的远程会话视图，用于转发屏幕键盘的按键。 */
+    private SessionView activeSessionView() {
+        for (Tab t : tabs) {
+            if (t.kind == KIND_SESSION && t.profile != null
+                    && t.view instanceof SessionView
+                    && SessionManager.get().get(t.profile.id) != null) {
+                return (SessionView) t.view;
+            }
+        }
+        return null;
+    }
+
+    /** 切到最近一个已连接的远程会话标签，成功返回 true。 */
+    private boolean focusAnySession() {
+        SessionView sv = activeSessionView();
+        if (sv == null) {
+            return false;
+        }
+        for (Tab t : tabs) {
+            if (t.view == sv) {
+                activeKey = t.key;
+                refreshTabs();
+                return true;
+            }
+        }
+        return false;
     }
 
     // ---------------------------------------------------------------- 连接生命周期
@@ -534,7 +1013,7 @@ public class MainActivity extends Activity implements
             setStatus(invalid, Theme.FAIL);
             return;
         }
-        setStatus("正在建立隧道…", Theme.WARN);
+        setStatus("正在建立连接…", Theme.WARN);
         try {
             Intent service = new Intent(this, TunnelService.class);
             if (Build.VERSION.SDK_INT >= 26) {
@@ -567,7 +1046,7 @@ public class MainActivity extends Activity implements
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            setStatus("隧道建立失败：" + e.getMessage(), Theme.FAIL);
+                            setStatus("连接失败：" + e.getMessage(), Theme.FAIL);
                         }
                     });
                 }
@@ -580,8 +1059,7 @@ public class MainActivity extends Activity implements
         selected = p;
         openSessionTab(p, server);
         rebuildSidebar();
-        setStatus("隧道已就绪 · " + p.displayTitle() + " · " + server.bindAddress()
-                + ":" + server.localPort(), Theme.OK);
+        setStatus("已连接 · " + p.displayTitle() + " · " + p.targetEndpoint(), Theme.OK);
         appendLog("会话已启动：" + p.targetEndpoint() + " → "
                 + server.bindAddress() + ":" + server.localPort());
         if (maximizeAfter) {
@@ -676,7 +1154,7 @@ public class MainActivity extends Activity implements
                         main.postDelayed(new Runnable() {
                             @Override
                             public void run() {
-                                setStatus(hasActiveSession() ? "隧道运行中" : "未连接", Theme.TEXT_DARK);
+                                setStatus(hasActiveSession() ? "会话运行中" : "未连接", Theme.TEXT_DARK);
                             }
                         }, 8000);
                         for (Tab t : tabs) {
@@ -927,6 +1405,24 @@ public class MainActivity extends Activity implements
         }
     }
 
+    /** 状态栏右侧固定显示当前安装包版本号（跟构建写入的 versionName 一致）。 */
+    private void showVersionInStatusBar() {
+        TextView version = findViewById(R.id.status_version);
+        if (version == null) {
+            return;
+        }
+        String name = null;
+        try {
+            name = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.isEmpty()) {
+            version.setVisibility(View.GONE);
+            return;
+        }
+        version.setText(name.startsWith("v") ? name : "v" + name);
+    }
+
     private void appendLog(String line) {
         if (store != null) {
             store.appendLog(line);
@@ -1155,6 +1651,8 @@ public class MainActivity extends Activity implements
     public void onSaveUiState(UiState s) {
         ui = s;
         store.saveUiState(ui);
+        // 气泡直径 / 透明度 / 描边可能在设置页刚改过，立即同步到全局浮层
+        applyGlobalBubbleStyle();
     }
 
     @Override

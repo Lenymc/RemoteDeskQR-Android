@@ -17,18 +17,23 @@ public class UiState {
     /** 透明度语义版本：1 起字段存「透明程度」而非「不透明度 alpha」，用于迁移旧 ui.json。 */
     private static final int BUBBLE_OPACITY_VERSION = 1;
 
+    /** 气泡直径版本：1 起档位由 30/36/42 改为 24/30/36，用于迁移旧 ui.json。 */
+    private static final int BUBBLE_DIAMETER_VERSION = 1;
+
     public ProxySettings globalProxy = new ProxySettings();
-    public int bubbleDiameter = 36;
+    public int bubbleDiameter = 30;
     public String bubbleBorderColorHex = "";
     /** 悬浮气泡透明度：0 = 完全不透明，0.9 = 最透明（仍留 10% 底色便于定位）。 */
     public float bubbleOpacity = 0.5f;
     public int bubbleOpacityVersion = BUBBLE_OPACITY_VERSION;
+    public int bubbleDiameterVersion = BUBBLE_DIAMETER_VERSION;
     public int bubbleClickAction = 3;
     public int bubbleDoubleClickAction = 1;
     public int bubbleRightClickAction = 3;
     public int bubbleActionsVersion = BUBBLE_ACTIONS_VERSION;
     public int bubbleHoverDelayMs = 1500;
-    public int sidebarWidthDp = 240;
+    /** 侧栏宽度（dp）。0 表示沿用布局资源默认值，用户拖动分隔条后才写入具体数值。 */
+    public int sidebarWidthDp = 0;
 
     public static UiState fromJson(JSONObject o) {
         UiState s = new UiState();
@@ -37,7 +42,19 @@ public class UiState {
         }
         JSONObject gp = o.optJSONObject("globalProxy");
         s.globalProxy = gp != null ? ProxySettings.fromJson(gp) : new ProxySettings();
-        s.bubbleDiameter = o.optInt("bubbleDiameter", 36);
+        int diameter = o.optInt("bubbleDiameter", 30);
+        if (o.has("bubbleDiameter") && o.optInt("bubbleDiameterVersion", 0) < BUBBLE_DIAMETER_VERSION) {
+            // 旧档位 30/36/42 按「小/中/大」整体缩小一档，保持用户原来的档位选择。
+            if (diameter == 30) {
+                diameter = 24;
+            } else if (diameter == 36) {
+                diameter = 30;
+            } else if (diameter == 42) {
+                diameter = 36;
+            }
+        }
+        s.bubbleDiameter = diameter;
+        s.bubbleDiameterVersion = BUBBLE_DIAMETER_VERSION;
         s.bubbleBorderColorHex = o.optString("bubbleBorderColorHex", "");
         float rawOpacity = (float) o.optDouble("bubbleOpacity", 0.5);
         if (o.optInt("bubbleOpacityVersion", 0) < BUBBLE_OPACITY_VERSION) {
@@ -50,7 +67,7 @@ public class UiState {
         s.bubbleDoubleClickAction = o.optInt("bubbleDoubleClickAction", 1);
         s.bubbleRightClickAction = o.optInt("bubbleRightClickAction", 3);
         s.bubbleHoverDelayMs = clampHover(o.optInt("bubbleHoverDelayMs", 1500));
-        s.sidebarWidthDp = o.optInt("sidebarWidthDp", 240);
+        s.sidebarWidthDp = o.optInt("sidebarWidthDp", 0);
         if (o.optInt("bubbleActionsVersion", 0) < BUBBLE_ACTIONS_VERSION) {
             // 旧版单击 0「无动作」、长按 2「切换主机」实际上都只弹出工具栏。
             // 迁移成 3「打开面板」，升级后单击 / 长按的手感保持不变。
@@ -70,6 +87,7 @@ public class UiState {
         try {
             o.put("globalProxy", globalProxy != null ? globalProxy.toJson() : new ProxySettings().toJson());
             o.put("bubbleDiameter", bubbleDiameter);
+            o.put("bubbleDiameterVersion", BUBBLE_DIAMETER_VERSION);
             o.put("bubbleBorderColorHex", bubbleBorderColorHex == null ? "" : bubbleBorderColorHex);
             o.put("bubbleOpacity", (double) clampTransparency(bubbleOpacity));
             o.put("bubbleOpacityVersion", BUBBLE_OPACITY_VERSION);
