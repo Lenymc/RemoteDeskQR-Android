@@ -1,5 +1,14 @@
 # RemoteDeskQR Android
 
+<p>
+  <a href="https://github.com/Lenymc/RemoteDeskQR-Android/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/Lenymc/RemoteDeskQR-Android?label=release&color=2ea043"></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Android%20arm64--v8a-3ddc84">
+  <img alt="minSdk" src="https://img.shields.io/badge/minSdk-26-brightgreen">
+  <img alt="FreeRDP" src="https://img.shields.io/badge/FreeRDP-3.33.1-informational">
+  <a href="https://github.com/Lenymc/RemoteDeskQR-Android/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/Lenymc/RemoteDeskQR-Android"></a>
+  <a href="https://github.com/Lenymc/RemoteDeskQR-Android/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/Lenymc/RemoteDeskQR-Android?style=social"></a>
+</p>
+
 一款支持HTTP/SOCKS代理的windows远程桌面客户端软件，重点适配平板 HD 分辨率。
 成品：`dist/RemoteDeskQR-1.0.apk`（已签名，minSdk 26 / targetSdk 33）。
 
