@@ -15,6 +15,22 @@
 首次启动不预置任何主机、账号或口令：在「主页 → ＋ 新建连接」录入目标信息，
 配置以 Android Keystore AES/GCM 加密后仅保存在本机。
 
+## 当前版本与依赖组件
+
+| 项目 | 版本 | 说明 |
+| --- | --- | --- |
+| RemoteDeskQR Android | **v1.11.28i** | 本仓库当前发布版本（2026-11-29） |
+| FreeRDP（libfreerdp / libfreerdp-client） | 3.33.1 | RDP 协议栈，静态链接进 `libqrdp2.so` |
+| WinPR | 3.33.1 | FreeRDP 的平台抽象层，随 FreeRDP 一起静态链接 |
+| OpenSSL（libssl / libcrypto） | 3.0.13 | TLS 与证书校验，静态链接 |
+| Android SDK | API 35 / build-tools 35.0.0 | 编译目标 |
+| Android NDK | 25.2.9519653 | 原生库交叉编译工具链 |
+| JDK | 17 | Java 编译 |
+| minSdk / targetSdk | 26 / 33 | 运行时兼容范围 |
+
+最新安装包见 [Releases](https://github.com/Lenymc/RemoteDeskQR-Android/releases/latest)；
+原生库重编译步骤见 `tools/build_native.sh`。
+
 ## 功能
 
 - 内嵌 FreeRDP：RDP 画面在应用内直接渲染（JNI + Android Bitmap 零拷贝），不依赖外部 RDP 客户端
@@ -45,7 +61,7 @@
 
 ## 实现说明
 
-- 原版用 `mstscax.dll`；Android 侧把 FreeRDP 2.11.7 + OpenSSL 交叉编译成
+- 原版用 `mstscax.dll`；Android 侧把 FreeRDP 3.33.1 + OpenSSL 3.0.13 交叉编译成
   `libqrdp2.so`，经 JNI 把远端帧缓冲直接写入 Android Bitmap。
 - 第三方原生库源码体量大，不随仓库分发；仓库已含预编译
   `app/src/main/jniLibs/arm64-v8a/libqrdp2.so`，`tools/build.py` 可直接打包 APK。
@@ -55,7 +71,7 @@
 ## 第三方组件与许可
 
 原创代码采用 Apache-2.0（见 `LICENSE`）。随仓库分发的 `libqrdp2.so` 静态链接
-FreeRDP 2.11.7（含 WinPR、disp 通道）与 OpenSSL 3.0.13，两者同为 Apache-2.0，
+FreeRDP 3.33.1（含 WinPR、disp 通道）与 OpenSSL 3.0.13，两者同为 Apache-2.0，
 允许闭源及二进制再分发。`rdp/BitmapCodec.java` 的 Interleaved RLE 解码移植并修改自
 FreeRDP，文件头保留了原版权声明。组件清单、版权人、改写说明与许可证全文见
 `THIRD_PARTY_NOTICES.md` 和 `licenses/` 目录；再分发 APK 时请一并保留这些文件。

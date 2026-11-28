@@ -10,12 +10,12 @@
 
 | 组件 | 版本 | 用途 | 许可证 | 许可证全文 |
 | --- | --- | --- | --- | --- |
-| FreeRDP（libfreerdp / libfreerdp-client、WinPR、channels 含 disp） | 2.11.7 | RDP 协议栈与显示控制通道 | Apache License 2.0 | `licenses/FreeRDP-2.11.7-LICENSE.txt` |
+| FreeRDP（libfreerdp / libfreerdp-client、WinPR、channels 含 disp） | 3.33.1 | RDP 协议栈与显示控制通道 | Apache License 2.0 | `licenses/FreeRDP-3.33.1-LICENSE.txt` |
 | OpenSSL（libcrypto / libssl） | 3.0.13 | TLS / 证书 / 加密运算 | Apache License 2.0 | `licenses/OpenSSL-3.0.13-LICENSE.txt` |
 
 两份许可证全文均取自对应版本的官方发布源码，未作改动；根目录 `LICENSE`
 同时提供一份完整的 Apache License 2.0 文本。
-FreeRDP 2.11.7 上游未提供 `NOTICE` 文件，因此没有可随附的 NOTICE 内容。
+FreeRDP 3.33.1 上游未提供 `NOTICE` 文件，因此没有可随附的 NOTICE 内容。
 
 **版权归属（保留自上游源码）**
 
